@@ -54,6 +54,13 @@ def test_macro_values_are_lagged_one_day():
     assert out.loc["2024-01-03", "vix"] == 10.0 and out.loc["2024-01-04", "vix"] == 20.0
 
 
+def test_old_macro_values_are_not_carried_forward_for_long():
+    # With FRED unreachable the pipeline may use an old copy: its last value is current for two weeks, not for months.
+    macro = pd.DataFrame({"date": pd.to_datetime(["2024-01-02"]), "vix": [10.0], "tbill_3m": 5.0, "treasury_10y": 4.0, "term_spread": -1.0})
+    out = add_macro_features(_frame(["2024-01-10", "2024-03-01"]), macro).set_index("date")
+    assert out.loc["2024-01-10", "vix"] == 10.0 and pd.isna(out.loc["2024-03-01", "vix"])
+
+
 def test_live_features_flag_membership_and_rank_only_members(live_world, live_features):
     joined = live_world.membership.set_index("ticker").loc["T13", "start"]
     left = live_world.membership.set_index("ticker").loc["T12", "end"]

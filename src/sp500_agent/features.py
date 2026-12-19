@@ -8,6 +8,7 @@ from scipy.special import ndtri
 
 from .config import EXECUTION_LAG_DAYS, FEATURES_PATH, HORIZONS, NEWS_PATH, TRADING_DAYS_PER_YEAR
 from .sentiment import lexicon_score, score_texts
+from .splits import split_factor_on
 
 SENTIMENT_LABELS = {"positive": 1.0, "bullish": 1.0, "neutral": 0.0, "negative": -1.0, "bearish": -1.0}
 
@@ -35,6 +36,8 @@ MIN_PEER_GROUP = 4
 MIN_INDUSTRY_NAMES = 5
 # Fundamentals older than this (e.g. a company that stopped filing) are treated as unknown.
 MAX_FUNDAMENTALS_AGE_DAYS = 550
+# Macro values older than this are unknown rather than current (FRED unreachable, so an old copy is in use).
+MAX_MACRO_AGE_DAYS = 14
 # A price-to-book outside this range almost always means a share count that doesn't match the traded
 # share class (e.g. Berkshire reports Class A shares only); valuation ratios are dropped for such rows.
 PLAUSIBLE_PRICE_TO_BOOK = (0.05, 200.0)
@@ -390,7 +393,8 @@ def add_point_in_time_fundamentals(features: pd.DataFrame, pit: pd.DataFrame, ma
     """Join the fundamentals known on each date and derive valuation, quality and investment ratios.
 
     A filing becomes usable the day after its filing date. Market cap uses the as-traded price
-    (`raw_close`, splits undone) times the share count reported at the time.
+    (`raw_close`, splits undone) times the last reported share count, restated for any split since it was
+    filed (`split_factor`): the price reacts to a split at once, the reported count only at the next filing.
     """
     pit = pit.copy()
     pit["available_date"] = pd.to_datetime(pit["available_date"]).astype("datetime64[ns]")
@@ -398,6 +402,9 @@ def add_point_in_time_fundamentals(features: pd.DataFrame, pit: pd.DataFrame, ma
     keep = ["ticker", "available_date", "revenue_ttm", "net_income_ttm", "revenue_growth_yoy", "equity", "liabilities", "shares_outstanding"]
     extra = [col for col in ["gross_profit_ttm", "operating_cash_flow_ttm", "assets"] if col in pit.columns]
     keep += extra
+    if "shares_filed" in pit.columns:
+        pit["shares_filed"] = pd.to_datetime(pit["shares_filed"]).astype("datetime64[ns]")
+        keep.append("shares_filed")
     merged = pd.merge_asof(
         features.sort_values("date"),
         pit[keep].sort_values("available_date"),
@@ -409,7 +416,13 @@ def add_point_in_time_fundamentals(features: pd.DataFrame, pit: pd.DataFrame, ma
 
     price = merged["raw_close"] if "raw_close" in merged.columns else merged["close"]
     equity = merged["equity"].where(merged["equity"] > 0)
-    market_cap = price * merged["shares_outstanding"]
+    if "split_factor" in merged.columns:
+        filed = merged["shares_filed"] if "shares_filed" in merged.columns else merged["available_date"]
+        adjusted_shares = merged["shares_outstanding"] * split_factor_on(merged["ticker"], filed, merged)  # today's units
+        shares = adjusted_shares / merged["split_factor"]  # units of the row's date, like raw_close
+    else:
+        adjusted_shares = shares = merged["shares_outstanding"]
+    market_cap = price * shares
     price_to_book = market_cap / equity
     implausible = (price_to_book < PLAUSIBLE_PRICE_TO_BOOK[0]) | (price_to_book > PLAUSIBLE_PRICE_TO_BOOK[1])
     market_cap = market_cap.mask(implausible)
@@ -437,24 +450,26 @@ def add_point_in_time_fundamentals(features: pd.DataFrame, pit: pd.DataFrame, ma
         # Asset growth (Cooper, Gulen and Schill): total assets against a year (252 sessions) earlier.
         merged["asset_growth"] = assets / assets.groupby(merged["ticker"]).shift(TRADING_DAYS_PER_YEAR) - 1
     # Net share issuance (Pontiff and Woodgate): growth in split-adjusted shares outstanding over a year.
-    split_factor = merged["split_factor"] if "split_factor" in merged.columns else 1.0
-    adjusted_shares = merged["shares_outstanding"] * split_factor
     merged["net_issuance"] = adjusted_shares / adjusted_shares.groupby(merged["ticker"]).shift(TRADING_DAYS_PER_YEAR) - 1
-    return merged.drop(columns=["available_date", "revenue_ttm", "equity", "liabilities", "shares_outstanding", *extra])
+    return merged.drop(columns=["available_date", "revenue_ttm", "equity", "liabilities", "shares_outstanding", "shares_filed", *extra], errors="ignore")
 
 
-def standardized_surprises(eps: pd.DataFrame, earnings_dates: pd.DataFrame | None = None) -> pd.DataFrame:
+def standardized_surprises(eps: pd.DataFrame, earnings_dates: pd.DataFrame | None = None, split_factors: pd.DataFrame | None = None) -> pd.DataFrame:
     """Standardized unexpected earnings (SUE) per quarter, with the date the market learned it.
 
     SUE = (EPS - EPS four quarters earlier) / standard deviation of that seasonal change over the previous
     eight quarters (Foster, Olsen and Shevlin; the basis of post-earnings-announcement drift). The quarter
     becomes known at its earnings release (8-K item 2.02) when one falls between the quarter end and the
-    10-Q/10-K filing; otherwise the day after the filing. Returns columns: ticker, available, sue.
+    10-Q/10-K filing; otherwise the day after the filing. With `split_factors` (ticker, date, split_factor),
+    EPS filed before and after a stock split is compared in the same units. Returns columns: ticker,
+    available, sue.
     """
     q = eps.copy()
     q["period_end"] = pd.to_datetime(q["period_end"]).astype("datetime64[ns]")
     q["filed"] = pd.to_datetime(q["filed"]).astype("datetime64[ns]")
     q = q.dropna(subset=["period_end", "eps"]).sort_values(["ticker", "period_end"]).drop_duplicates(["ticker", "period_end"])
+    if split_factors is not None:
+        q["eps"] = q["eps"] / split_factor_on(q["ticker"], q["filed"], split_factors)
     previous = q[["ticker", "period_end", "eps"]].rename(columns={"period_end": "prev_end", "eps": "prev_eps"})
     q["target"] = q["period_end"] - pd.Timedelta(days=365)
     q = pd.merge_asof(
@@ -484,7 +499,7 @@ def add_earnings_features(features: pd.DataFrame, eps: pd.DataFrame | None, earn
     """
     features = features.assign(date=pd.to_datetime(features["date"]).astype("datetime64[ns]")).sort_values(["ticker", "date"]).reset_index(drop=True)
     if eps is not None and not eps.empty:
-        surprises = standardized_surprises(eps, earnings_dates)
+        surprises = standardized_surprises(eps, earnings_dates, features if "split_factor" in features.columns else None)
         merged = pd.merge_asof(
             features[["ticker", "date"]].reset_index().sort_values("date"), surprises.sort_values("available"),
             left_on="date", right_on="available", by="ticker", direction="backward",
@@ -536,6 +551,7 @@ def add_macro_features(features: pd.DataFrame, macro: pd.DataFrame) -> pd.DataFr
     """Market-wide conditions known before each date: VIX level, change and regime, rates and the yield curve.
 
     vix_regime is the VIX against its own trailing year (a z-score): high when fear is unusually high.
+    Dates more than MAX_MACRO_AGE_DAYS after the last macro value get none, rather than a stale one.
     """
     macro = macro.sort_values("date").ffill()
     vix_mean = macro["vix"].rolling(252, min_periods=126).mean()
@@ -549,6 +565,7 @@ def add_macro_features(features: pd.DataFrame, macro: pd.DataFrame) -> pd.DataFr
     merged = pd.merge_asof(
         features.sort_values("date"), macro.sort_values("macro_date"),
         left_on="date", right_on="macro_date", direction="backward", allow_exact_matches=False,
+        tolerance=pd.Timedelta(days=MAX_MACRO_AGE_DAYS),
     )
     return merged.drop(columns="macro_date").sort_values(["ticker", "date"]).reset_index(drop=True)
 

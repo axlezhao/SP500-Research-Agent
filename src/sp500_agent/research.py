@@ -555,6 +555,8 @@ def _data_and_caveats(eda: dict, quality: dict, has_cash: bool) -> tuple[str, st
         lines.append(f"- Model and backtest use only stocks that were S&P 500 members on each date ({eda['index_member_rows']:,} of {eda['rows']:,} rows).")
     if eda.get("fundamentals_coverage") is not None:
         lines.append(f"- Point-in-time SEC fundamentals available on {_pct(eda['fundamentals_coverage'])} of those rows.")
+    for problem in (quality.get("source_problems") or {}).values():
+        lines.append(f"- **Missing source:** {problem}")
     prices = quality.get("prices", {})
     if prices.get("extreme_daily_moves"):
         lines.append(f"- Data checks: {prices['extreme_daily_moves']} daily moves above 40% (kept: usually real events such as bankruptcies or spin-offs, sometimes data errors); longest gap between trading days {prices.get('longest_gap_days')} days.")

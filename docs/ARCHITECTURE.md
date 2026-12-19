@@ -44,6 +44,7 @@ The pipeline writes files: features, a trained model, research artifacts and a r
 | `sources/` | One connector per source (`wikipedia`, `yahoo`, `sec`, `fred`, `french`, `insiders`, `news`) plus a shared `http` client with rate limiting and retries |
 | `ingest.py` | Assembles a `Dataset` from live, Kaggle or sample data; caching, cleaning, data-quality report |
 | `features.py` | Session calendar, price, risk, industry, fundamental, earnings, insider and macro features; delisting-aware forward returns; yes/no and ranked targets |
+| `splits.py` | Keeps share counts and EPS in consistent units across stock splits; tells splits from spin-offs |
 | `sentiment.py` | Headline sentiment: finance lexicon with negation, optional Loughran-McDonald dictionary or FinBERT |
 | `config.py` | Paths, horizons, and `ResearchSpec`, which defines what the model predicts |
 | `model.py` | Model zoo (classifiers and rank regressors, plus a fixed-sign anomaly composite), training on non-overlapping dates, tuning inside the training window, scoring the latest date |
@@ -68,6 +69,7 @@ The pipeline writes files: features, a trained model, research artifacts and a r
 **Prices.**
 - **Coverage:** Yahoo prices are downloaded for current members and for every former member since the start date.
 - **Two price series:** the dividend-adjusted close drives returns. An *as-traded* price (split adjustment undone, using the split history) pairs with reported share counts to give the market cap of the day.
+- **Splits between filings:** the price reacts to a split at once, the reported share count only at the next filing. The last reported count is restated for any split since it was filed, so market cap, valuation ratios and net issuance stay continuous. Yahoo also lists spin-offs as splits with odd ratios (GE, 1.253); those change the price but not the share count, so only ratios of small whole numbers count as splits.
 - **Unfinished sessions:** today's bar is dropped until the market closes.
 
 **Cleaning former members.**
@@ -83,7 +85,7 @@ The pipeline writes files: features, a trained model, research artifacts and a r
 - **Trailing 12 months:** four consecutive quarters are chained. A missing fourth quarter is derived as the annual figure minus the first three. Quarters of 80–120 days are accepted, which covers 52/53-week calendars.
 - **Year-to-date items:** cash flows (and some income items) are reported year to date in 10-Qs; each quarter is the difference between consecutive year-to-date values.
 - **Other fields:** year-on-year revenue growth; gross profit (or revenue minus cost of revenue); operating cash flow; total assets; equity and liabilities (backed out of total assets when liabilities aren't tagged); shares outstanding, summed across share classes.
-- **Quarterly EPS** (diluted), as first reported, for the earnings-surprise signal.
+- **Quarterly EPS** (diluted), as first reported, for the earnings-surprise signal. EPS filed before and after a split is converted to the same units before quarters are subtracted or compared.
 
 **SEC submissions.** Each company's filing index gives its SIC industry code and the dates of its earnings releases (8-K item 2.02). The SIC code supplies the sector of former members, which Wikipedia doesn't record: labelling them "Unknown" would hand the model a flag meaning "this stock will leave the index". `industry` (the two-digit SIC group) is defined the same way for every stock.
 
@@ -93,6 +95,7 @@ The pipeline writes files: features, a trained model, research artifacts and a r
 
 **Caching and quality.**
 - **Caching:** each source is cached in `data/raw/live/` with its own maximum age and the parameters it was fetched with.
+- **FRED unavailable:** the run continues with the last downloaded copy of the macro data, or without it (no VIX or yield inputs, Sharpe ratios not in excess of T-bills). Values more than 14 days old count as unknown. The report and the agent name the missing source.
 - **Quality report:** each run records coverage, survivorship, dropped tickers, daily moves above 40%, gaps between trading days and SEC failures. It's shown in the report, the Data page and the agent's `dataset_overview` tool.
 
 ## Point-in-time rules
@@ -240,6 +243,7 @@ All tests run offline:
 |---|---|
 | Point in time | Features on truncated data equal features on the full history; a filing is invisible on its filing day; earnings news usable only from its release; macro data lagged; only members ranked and traded |
 | Leakage | Walk-forward AUC on random-walk data stays near 0.5; folds are ordered and embargoed; the holdout and labels reaching into it are hidden |
+| Splits | Market cap, net issuance and earnings surprise are continuous through splits; spin-offs don't change the share count |
 | Bias fixes | Former members get a SIC sector or none, never a placeholder; stocks that stop trading keep their returns; sessions, not rows |
 | Data | SEC restatements ignored, Q4 derived, share classes summed; membership intervals; recycled tickers dropped |
 | Quant | Backtest arithmetic, costs, buffers, smoothing, spread costs and borrow, optimiser constraints, staggered starts, sector-neutral picks, SPY windows; attribution recovers known betas and alpha |

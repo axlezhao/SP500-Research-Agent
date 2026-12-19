@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from ..splits import share_split_ratio
+
 PRICE_COLUMNS = ["open", "high", "low", "close", "adj_close", "volume", "splits"]
 
 
@@ -58,14 +60,20 @@ def add_raw_close(prices: pd.DataFrame) -> pd.DataFrame:
 
     Yahoo's `close` is split-adjusted. A share count filed before a 4:1 split must be paired with the
     pre-split price, so multiply by the product of all split ratios after each date.
+
+    `split_factor` is the same product over real share splits only. Yahoo also lists spin-offs as splits;
+    they change the price adjustment but not the share count (see sp500_agent.splits).
     """
     prices = prices.sort_values(["ticker", "date"]).copy()
     ratio = prices["splits"].fillna(0).replace(0, 1.0).astype(float)
-    # Product of ratios strictly after each row = reverse cumulative product, shifted by one row.
-    after = ratio.groupby(prices["ticker"]).transform(lambda r: r[::-1].cumprod()[::-1].shift(-1).fillna(1.0))
-    prices["raw_close"] = prices["close"] * after
-    # Shares reported at the time x split_factor = shares in today's split-adjusted units (for net issuance).
-    prices["split_factor"] = after
+
+    def product_after(ratios: pd.Series) -> pd.Series:
+        # Product of ratios strictly after each row = reverse cumulative product, shifted by one row.
+        return ratios.groupby(prices["ticker"]).transform(lambda r: r[::-1].cumprod()[::-1].shift(-1).fillna(1.0))
+
+    prices["raw_close"] = prices["close"] * product_after(ratio)
+    # Shares as filed x split_factor on the filing date = shares in today's split-adjusted units.
+    prices["split_factor"] = product_after(ratio.map(share_split_ratio))
     return prices
 
 

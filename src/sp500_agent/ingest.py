@@ -24,8 +24,9 @@ MAX_AGE = {
     "universe": timedelta(days=7), "prices": timedelta(hours=12), "benchmark": timedelta(hours=12), "fundamentals": timedelta(days=7),
     "events": timedelta(days=7), "macro": timedelta(hours=12), "french": timedelta(days=7), "insiders": timedelta(days=30),
 }
-# Bump when the fundamentals table gains columns, so caches built by older code are refetched.
-FUNDAMENTALS_VERSION = 2
+# Bump when a cached table changes columns or meaning, so caches built by older code are refetched.
+PRICES_VERSION = 2
+FUNDAMENTALS_VERSION = 3
 # The S&P 500 itself, for comparison: SPY's dividend-adjusted price (a total-return proxy).
 INDEX_SYMBOL = "SPY"
 EXTREME_DAILY_MOVE = 0.4
@@ -104,6 +105,15 @@ def _cached(cache_dir: Path, name: str, params: dict, refresh: bool, fetch, log)
     return frames
 
 
+def _last_download(cache_dir: Path, name: str, params: dict) -> tuple[dict[str, pd.DataFrame], str] | None:
+    """(frames, fetch time) of the last successful download of a source, however old, if its parameters match."""
+    entry = _read_meta(cache_dir).get(name, {})
+    files = entry.get("files", [])
+    if not files or entry.get("params") != params or not all((cache_dir / f"{stem}.parquet").exists() for stem in files):
+        return None
+    return {stem: pd.read_parquet(cache_dir / f"{stem}.parquet") for stem in files}, entry["fetched_at"]
+
+
 # -- live -------------------------------------------------------------------------------------------
 def load_live(
     start: str = DEFAULT_START,
@@ -121,6 +131,7 @@ def load_live(
     from .sources.http import HttpClient
 
     client = client or HttpClient(max_per_second=4)
+    problems: dict[str, str] = {}  # sources this run had to do without, or use an old copy of
 
     def universe():
         constituents = wikipedia.fetch_constituents(client)
@@ -139,7 +150,8 @@ def load_live(
         frame = yahoo.fetch_prices(tickers, start=start, downloader=price_downloader)
         return {"prices": frame}, {"requested": len(tickers)}
 
-    price_frame = _cached(cache_dir, "prices", {"start": start, "tickers": len(tickers), "limit": limit}, refresh, prices, log)["prices"]
+    price_params = {"start": start, "tickers": len(tickers), "limit": limit, "version": PRICES_VERSION}
+    price_frame = _cached(cache_dir, "prices", price_params, refresh, prices, log)["prices"]
     price_frame, cleaning = clean_former_members(price_frame, membership, set(current), start)
 
     def benchmark():
@@ -161,7 +173,9 @@ def load_live(
             cik_map = sec.fetch_cik_map(sec_http)
             wiki_ciks = dict(zip(constituents["ticker"], constituents["cik"]))
             ciks = {t: int(wiki_ciks[t]) if pd.notna(wiki_ciks.get(t)) else cik_map[t] for t in priced if pd.notna(wiki_ciks.get(t)) or t in cik_map}
-            table, eps_table, failed = sec.fetch_company_facts(sec_http, ciks, on_progress=lambda done, total: log(f"    {done}/{total} companies"))
+            table, eps_table, failed = sec.fetch_company_facts(
+                sec_http, ciks, on_progress=lambda done, total: log(f"    {done}/{total} companies"), split_factors=price_frame[["ticker", "date", "split_factor"]],
+            )
             cik_frame = pd.DataFrame({"ticker": list(ciks), "cik": list(ciks.values())})
             return {"fundamentals": table, "eps": eps_table, "ciks": cik_frame}, {"failed": failed, "without_cik": sorted(set(priced) - set(ciks))}
 
@@ -191,7 +205,18 @@ def load_live(
     else:
         ciks = pd.DataFrame({"ticker": constituents["ticker"], "cik": constituents["cik"]}).dropna()
 
-    macro = _cached(cache_dir, "macro", {"start": start}, refresh, lambda: ({"macro": fred.fetch_macro(start=start)}, {}), log)["macro"]
+    macro, macro_params = None, {"start": start}
+    try:
+        macro = _cached(cache_dir, "macro", macro_params, refresh, lambda: ({"macro": fred.fetch_macro(client, start=start)}, {}), log)["macro"]
+    except Exception as exc:  # rates and VIX improve the research but aren't essential
+        error = f"{type(exc).__name__}: {str(exc)[:120]}"
+        previous = _last_download(cache_dir, "macro", macro_params)
+        if previous is not None:
+            macro = previous[0]["macro"]
+            problems["macro"] = f"FRED could not be reached ({error}); using the copy downloaded {previous[1][:10]}."
+        else:
+            problems["macro"] = f"FRED could not be reached ({error}); no VIX or yield inputs, and Sharpe ratios are not in excess of T-bills."
+        log(f"  macro: {problems['macro']}")
     factor_frame = None
     if factors:
         try:
@@ -225,6 +250,8 @@ def load_live(
         sec_failures=sec_failures,
         fetched_at={name: entry.get("fetched_at") for name, entry in meta.items()},
     )
+    if problems:
+        dataset.quality["source_problems"] = problems
     if "survivorship" in dataset.quality:
         dataset.quality["survivorship"].update(cleaning)
     return dataset

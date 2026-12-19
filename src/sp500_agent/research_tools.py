@@ -414,6 +414,8 @@ class ResearchToolkit:
             out["former_members_with_prices"] = f"{q['survivorship']['former_members_with_prices']} of {q['survivorship']['former_members']}"
         if "fundamentals" in q:
             out["tickers_with_sec_fundamentals"] = q["fundamentals"]["tickers_with_data"]
+        if q.get("source_problems"):
+            out["source_problems"] = q["source_problems"]
         return out
 
     def search_companies(self, query: str, limit: int = 5) -> dict:
