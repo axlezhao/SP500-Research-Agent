@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from sp500_agent import ingest
 from sp500_agent.ingest import clean_former_members, load_live
@@ -125,6 +126,39 @@ def test_missing_sec_contact_skips_fundamentals(live, monkeypatch, tmp_path):
     data = load_live(start="2018-01-01", cache_dir=tmp_path / "nosec", client=live.web, price_downloader=fake_downloader([]), log=messages.append)
     assert data.fundamentals is None and "fundamentals" not in data.quality
     assert any("SEC_USER_AGENT" in m for m in messages)
+
+
+class FredDown(FakeWeb):
+    """Wikipedia answers; FRED refuses, as it does for some networks."""
+
+    def get_text(self, url, params=None):
+        if "stlouisfed" in url:
+            raise requests.HTTPError("403 Client Error: Forbidden")
+        return super().get_text(url, params)
+
+
+def test_live_run_continues_without_fred(live):
+    messages = []
+    data = live.load(client=FredDown(), log=messages.append)
+    assert data.macro is None and set(data.prices["ticker"]) == {"AAA", "BRK.B", "NEW", "OLD"}
+    assert data.fundamentals is not None  # the rest of the run is unaffected
+    assert "403" in data.quality["source_problems"]["macro"] and "T-bills" in data.quality["source_problems"]["macro"]
+    assert any("FRED could not be reached" in m for m in messages)
+
+
+def test_fred_outage_falls_back_to_the_last_download(live):
+    first = live.load()
+    assert "source_problems" not in first.quality
+    again = live.load(client=FredDown(), refresh=True)
+    pd.testing.assert_frame_equal(again.macro, first.macro)
+    assert "using the copy downloaded" in again.quality["source_problems"]["macro"]
+
+
+def test_missing_source_is_named_in_the_report():
+    from sp500_agent.research import _data_and_caveats
+
+    lines, _ = _data_and_caveats({"rows": 1}, {"source": "live", "source_problems": {"macro": "FRED could not be reached."}}, has_cash=False)
+    assert "**Missing source:** FRED could not be reached." in lines
 
 
 def test_clean_former_members_keeps_current_members_untouched():

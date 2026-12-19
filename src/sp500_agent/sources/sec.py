@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 
+from ..splits import split_factor_on
 from .http import HttpClient
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -57,7 +58,7 @@ NINE_MONTH_DAYS = (260, 290)
 ANNUAL_DAYS = (350, 380)
 PIT_COLUMNS = [
     "available_date", "period_end", "revenue_ttm", "net_income_ttm", "revenue_growth_yoy", "equity", "liabilities", "shares_outstanding",
-    "gross_profit_ttm", "operating_cash_flow_ttm", "assets",
+    "gross_profit_ttm", "operating_cash_flow_ttm", "assets", "shares_filed",
 ]
 EPS_COLUMNS = ["period_end", "eps", "filed"]
 
@@ -238,12 +239,17 @@ def point_in_time(facts: dict) -> pd.DataFrame:
         if records.empty:
             timeline[name] = np.nan
             continue
-        known = _known_as_of(records[["end", "value", "available"]].astype({"available": "datetime64[ns]", "end": "datetime64[ns]"}), "value")
+        known = _known_as_of(records[["end", "value", "available"]].astype({"available": "datetime64[ns]", "end": "datetime64[ns]"}), "value").assign(filed=lambda k: k["available"])
         merged = pd.merge_asof(timeline, known.rename(columns={"available": "available_date"}).sort_values("available_date"), on="available_date", direction="backward")
         timeline[name] = merged["value"].astype(float)
+        if name == "shares_outstanding":
+            # A share count carried forward keeps its own filing date: that fixes which splits it includes.
+            timeline["shares_filed"] = merged["filed"]
         if name in ("revenue_ttm", "net_income_ttm"):
             period_end = period_end.combine(merged["end"], lambda a, b: b if pd.isna(a) or (pd.notna(b) and b > a) else a)
     timeline["period_end"] = period_end
+    if "shares_filed" not in timeline:
+        timeline["shares_filed"] = pd.Series(pd.NaT, index=timeline.index, dtype="datetime64[ns]")
     # Some filers (many banks and insurers) never tag total liabilities: back them out of total assets.
     if timeline["liabilities"].isna().all():
         assets_rows = _instant(_facts_frame(facts, "us-gaap", INSTANT_CONCEPTS["assets"]))
@@ -254,30 +260,48 @@ def point_in_time(facts: dict) -> pd.DataFrame:
     return timeline[PIT_COLUMNS]
 
 
-def quarterly_eps(facts: dict) -> pd.DataFrame:
+def quarterly_eps(facts: dict, split_factors: pd.DataFrame | None = None) -> pd.DataFrame:
     """Diluted EPS per fiscal quarter as first reported, with the filing date of the 10-Q or 10-K.
 
     The fourth quarter is the annual figure minus the first three (an approximation for EPS, since the
-    share count moves during the year, and the standard one). Returns columns: period_end, eps, filed.
+    share count moves during the year, and the standard one). With `split_factors` (this company's ticker,
+    date and split_factor), the subtraction is done in one unit: after a mid-year split the annual figure is
+    post-split while the early quarters were filed pre-split. Every EPS returned is in the units of its
+    filing date. Returns columns: period_end, eps, filed.
     """
+
+    def factor(filed: pd.Series) -> pd.Series | float:
+        if split_factors is None or split_factors.empty:
+            return 1.0
+        return split_factor_on(pd.Series(split_factors["ticker"].iloc[0], index=filed.index), filed, split_factors)
+
     for concept in EPS_CONCEPTS:  # one concept throughout: basic and diluted EPS don't mix
         frame = _facts_frame(facts, "us-gaap", [concept])
+        if not frame.empty:
+            frame = frame.assign(val=frame["val"] / factor(frame["filed"]))
         quarters, _ = quarterly_values(frame)
         if len(quarters) >= 4:
+            quarters = quarters.assign(val=quarters["val"] * factor(quarters["filed"]))
             return quarters.rename(columns={"end": "period_end", "val": "eps"})[EPS_COLUMNS].reset_index(drop=True)
     return pd.DataFrame(columns=EPS_COLUMNS)
 
 
-def fetch_company_facts(client: HttpClient, ciks: dict[str, int], workers: int = 4, on_progress=None) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, str]]:
+def fetch_company_facts(client: HttpClient, ciks: dict[str, int], workers: int = 4, on_progress=None, split_factors: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, str]]:
     """Point-in-time fundamentals and quarterly EPS for many tickers, from one company-facts download each.
 
+    `split_factors` (ticker, date, split_factor) keeps EPS consistent across stock splits.
     Returns (fundamentals with a ticker column, EPS with a ticker column, {ticker: why it failed}).
     """
+    factors_by_ticker: dict[str, pd.DataFrame] = {}
+    if split_factors is not None:
+        ever_split = split_factors.loc[split_factors["split_factor"] != 1, "ticker"].unique()
+        factors_by_ticker = dict(tuple(split_factors[split_factors["ticker"].isin(ever_split)].groupby("ticker")))
+
     def one(item):
         ticker, cik = item
         try:
             facts = client.get_json(FACTS_URL.format(cik=cik))
-            return ticker, point_in_time(facts), quarterly_eps(facts), None
+            return ticker, point_in_time(facts), quarterly_eps(facts, factors_by_ticker.get(ticker)), None
         except Exception as exc:  # missing filer, network error, unexpected layout: skip this company, keep the reason
             return ticker, None, None, f"{type(exc).__name__}: {str(exc)[:120]}"
 

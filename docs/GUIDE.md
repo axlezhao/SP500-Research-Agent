@@ -175,6 +175,7 @@ Questions that work well:
 |---|---|
 | `Address already in use` | Another program has the port: `sp500-web --port 8010`, or `HOST_PORT=8010` with Docker. |
 | `fundamentals: skipped. SEC EDGAR needs a User-Agent…` | Set `SEC_USER_AGENT` in `.env` with a contact email. |
+| `macro: FRED could not be reached…` | The run continues with the last downloaded macro data, or without it. Some networks are refused by FRED: try another one, then re-run. |
 | Yahoo download errors or missing tickers | Usually transient: re-run with `--refresh`. Delisted stocks are often unavailable; the data-quality report lists what's missing. |
 | `web/dist not found, serving the API only` | Build the dashboard: `cd web && npm install && npm run build`. |
 | Dashboard says "Run python run_pipeline.py first" | No research data yet in `data/processed/`; run the pipeline. |
@@ -185,7 +186,7 @@ Questions that work well:
 ## Development
 
 ```bash
-pytest                                  # ~140 offline tests, ~25 s
+pytest                                  # 220 offline tests, ~30 s
 sp500-web --reload                      # API with auto-restart
 cd web && npm run dev                   # dashboard on :5173 with hot reload, proxying /api to :8000
 cd web && npm run typecheck
