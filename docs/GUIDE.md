@@ -101,6 +101,7 @@ python run_pipeline.py [options]
 | `--quantile 0.2` | 0.2 | Share of stocks bought (and shorted) |
 | `--exit-quantile 0.4` | 0.4 | Buffer: keep a holding until it leaves this top share (set equal to `--quantile` for none) |
 | `--smooth-days 3` | 3 | Rank on each stock's score averaged over this many sessions |
+| `--tranches 1` | 1 | Overlapping portfolios, one replaced per rebalance: 4 holds every position four times as long and trades about a quarter as much |
 | `--construction quantile\|optimizer` | `quantile` | The production portfolio: quantile ranks, or the cost-aware, factor-neutral optimiser |
 | `--max-rows 150000` | 150,000 | Cap on training rows per model fit, for speed |
 | `--bootstrap-reps 2000` | 2,000 | Resamples for the bootstrap confidence intervals |
@@ -117,7 +118,7 @@ A full live run takes about 4–5 minutes the first time and 2–3 minutes from 
 | `reports/research/holdout_log.jsonl` | One line per holdout evaluation (`--evaluate-holdout`) |
 | `reports/live_signals/` | Each run's live ranking, scored by later runs once returns are known (the forward test) |
 
-What the model predicts is set in `src/sp500_agent/config.py` (`PRODUCTION_SPEC`, `EXPERIMENT_SPECS`). The default scores each stock's probability of beating a randomly chosen index member over the next 5 trading days, after scaling for volatility (a ranked target). [FINDINGS.md](FINDINGS.md) explains the earlier yes/no setups.
+What the model predicts is set in `src/sp500_agent/config.py` (`PRODUCTION_SPEC`, `EXPERIMENT_SPECS`). The default scores each stock's probability of beating a randomly chosen index member over the next 5 trading days, after scaling for volatility (a ranked target), with each day's beta and volatility tilts removed from the score. Set `neutral=()` on a `ResearchSpec` to rank on the raw score. [FINDINGS.md](FINDINGS.md) explains the earlier yes/no setups.
 
 **The holdout, step by step.** Research never sees data from `--holdout-start` on. When a setup is final, run `python run_pipeline.py --evaluate-holdout` once: it walks the saved model (same hyperparameters, same portfolio) through the holdout and logs the result. Each further evaluation is logged too, and the command tells you when the holdout has already been looked at: from then on it is no longer untouched, and only the forward test in `reports/live_signals/` is.
 

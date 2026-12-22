@@ -7,6 +7,8 @@ inside the training window, so the test period never trades a model more than a 
 
 Predictions carry generic columns (target, label, future_return, tradable_return) for the spec they
 were made under, so the backtest and diagnostics work the same for any horizon, peer group or target.
+`probability` is the score everything ranks on, with the spec's risk exposures removed; `raw_probability`
+is the model's own output.
 """
 
 from __future__ import annotations
@@ -19,8 +21,9 @@ from sklearn.inspection import permutation_importance
 from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 
-from .config import DECAY_HORIZONS, PRODUCTION_SPEC, RETRAIN_EVERY, ResearchSpec
+from .config import DECAY_HORIZONS, EXECUTION_LAG_DAYS, PRODUCTION_SPEC, RETRAIN_EVERY, ResearchSpec
 from .model import MODEL_FACTORIES, available_features, fit_model, investable, models_for, predict_score, sample_rows, tune_params
+from .neutral import neutralize_scores
 from .stats import information_coefficients, newey_west_tstat
 
 __all__ = ["information_coefficients"]  # re-exported: it used to live here
@@ -165,10 +168,11 @@ def walk_forward(
         else:
             params = tune_params(model_name, train, numeric, categorical, spec, max_rows) if tune else {}
         pipeline = fit_model(model_name, train, numeric, categorical, max_rows, spec.target_column, spec.target, params, spec.horizon)
-        probability = predict_score(pipeline, test[columns])
+        raw = predict_score(pipeline, test[columns])
+        probability = neutralize_scores(test, raw, spec.neutral)
         metrics.append(_fold_metrics(fold, train, test, probability, params))
         chosen.append(params)
-        predictions.append(test[[col for col in dict.fromkeys(keep) if col in test.columns]].assign(fold=fold.number, probability=probability))
+        predictions.append(test[[col for col in dict.fromkeys(keep) if col in test.columns]].assign(fold=fold.number, probability=probability, raw_probability=raw))
     return WalkForwardResult(
         model_name=model_name,
         predictions=pd.concat(predictions, ignore_index=True),
@@ -266,7 +270,7 @@ def signal_report(features: pd.DataFrame, predictions: pd.DataFrame, spec: Resea
     numeric, _ = available_features(window)
     rows = [{"signal": "model_probability", **ic_summary(information_coefficients(predictions, "probability"), step=spec.horizon)}]
     for col in numeric:
-        rows.append({"signal": col, **ic_summary(information_coefficients(window, col, spec.future_column), step=spec.horizon)})
+        rows.append({"signal": col, **ic_summary(information_coefficients(window, col, spec.tradable_column), step=spec.horizon)})
     return pd.DataFrame(rows).sort_values("ic_mean", key=lambda s: s.abs(), ascending=False).reset_index(drop=True)
 
 
@@ -294,7 +298,8 @@ def ic_breakdown(predictions: pd.DataFrame, spec: ResearchSpec = PRODUCTION_SPEC
 
 def ic_decay(features: pd.DataFrame, predictions: pd.DataFrame, signals: list[str], horizons=DECAY_HORIZONS, every: int = 5) -> pd.DataFrame:
     """How long does each signal's predictive power last? IC of the model score and the given signals
-    against forward returns of 1 to 63 sessions, on every `every`-th out-of-sample date.
+    against tradable returns (entered one session after the signal) of 1 to 63 sessions, on every
+    `every`-th out-of-sample date.
 
     A signal whose IC peaks at a day and vanishes by a week can't pay for weekly trading; one that holds up
     for months can be traded slowly and cheaply.
@@ -304,7 +309,8 @@ def ic_decay(features: pd.DataFrame, predictions: pd.DataFrame, signals: list[st
     dates = np.sort(window["date"].unique())[::every]
     panel = features[["ticker", "date", "close"]].sort_values(["ticker", "date"])
     by_ticker = panel.groupby("ticker", sort=False)["close"]
-    forward = pd.DataFrame({f"fwd_{h}": by_ticker.shift(-h) / panel["close"] - 1 for h in horizons}, index=panel.index)
+    entry = by_ticker.shift(-EXECUTION_LAG_DAYS)
+    forward = pd.DataFrame({f"fwd_{h}": by_ticker.shift(-h - EXECUTION_LAG_DAYS) / entry - 1 for h in horizons}, index=panel.index)
     panel = pd.concat([panel[["ticker", "date"]], forward], axis=1)
     base = window[window["date"].isin(dates)][["ticker", "date", *[s for s in signals if s in window.columns]]]
     base = base.merge(predictions[["ticker", "date", "probability"]], on=["ticker", "date"], how="left").merge(panel, on=["ticker", "date"], how="left")

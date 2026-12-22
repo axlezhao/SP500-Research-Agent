@@ -175,7 +175,7 @@ export default function Backtest() {
         </Card>
       )}
       {data.constructions && data.constructions.length > 0 && (
-        <Card title="Portfolio construction: where the costs go" subtitle="The same predictions traded four ways. Buffers and smoothing cut turnover; the optimiser trades only when the expected gain beats the cost, and its long-short is neutral to beta, size and value" bodyClassName="p-0">
+        <Card title="Portfolio construction: where the costs go" subtitle="The same predictions traded several ways. Buffers and smoothing cut turnover; overlapping tranches hold each position longer; the optimiser trades only when the expected gain beats the cost, and its long-short is neutral to beta, size and value" bodyClassName="p-0">
           <DataTable rows={data.constructions} columns={constructionColumns} rowKey={(r) => r.construction} />
         </Card>
       )}

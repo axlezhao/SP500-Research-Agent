@@ -16,6 +16,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from .config import MODEL_PATH, PRODUCTION_SPEC, ResearchSpec
 from .features import EVENT_SIGNALS, POINT_IN_TIME_RATIOS, PRICE_SIGNALS
+from .neutral import neutralize_scores
 from .stats import information_coefficients
 
 
@@ -41,47 +42,61 @@ MAX_STALENESS_DAYS = 7
 # (spin-off, split) or a shock outside what the model has seen; such stocks are left out of the ranking.
 SUSPECT_DAILY_MOVE = 0.4
 
-# The equal-weight baseline: documented anomalies with signs fixed from the literature, not fitted.
-# If a fitted model can't beat this, its extra complexity isn't earning anything.
-COMPOSITE_SIGNS = {
-    "return_5d_vs_industry_z": -1,  # short-term reversal within industry
-    "return_20d_vs_industry_z": -1,  # one-month reversal
-    "momentum_12_1_z": 1,
-    "residual_momentum_z": 1,
-    "industry_momentum_z": 1,
-    "high_52w_z": 1,
-    "volatility_20d_z": -1,  # low-risk anomaly
-    "idio_vol_63_z": -1,
-    "max_return_21_z": -1,
-    "beta_252_z": -1,
-    "earnings_yield_z": 1,
-    "book_to_market_z": 1,
-    "gross_profitability_z": 1,
-    "accruals_z": -1,
-    "asset_growth_z": -1,
-    "net_issuance_z": -1,
-    "sue_z": 1,
-    "ear_z": 1,
-    "insider_purchases_90d_z": 1,
+# The fixed baseline: documented anomalies with signs from the literature, not fitted. If a fitted model
+# can't beat this, its extra complexity isn't earning anything. Signals are averaged within a family first
+# and then across families, so four versions of "low risk" count as one idea rather than four votes.
+COMPOSITE_FAMILIES = {
+    "reversal": {"return_5d_vs_industry_z": -1, "return_20d_vs_industry_z": -1},
+    "momentum": {"momentum_12_1_z": 1, "residual_momentum_z": 1, "industry_momentum_z": 1, "high_52w_z": 1},
+    "low_risk": {"volatility_20d_z": -1, "idio_vol_63_z": -1, "max_return_21_z": -1, "beta_252_z": -1},
+    "value": {"earnings_yield_z": 1, "book_to_market_z": 1},
+    "quality": {"gross_profitability_z": 1, "accruals_z": -1, "asset_growth_z": -1, "net_issuance_z": -1},
+    "events": {"sue_z": 1, "ear_z": 1, "insider_purchases_90d_z": 1},
 }
+COMPOSITE_SIGNS = {signal: sign for family in COMPOSITE_FAMILIES.values() for signal, sign in family.items()}
+
+
+def composite_weights(numeric: list[str]) -> list[list[float]]:
+    """One row per family with a signal in `numeric`, one column per input: the sign over the family's size."""
+    rows = []
+    for family in COMPOSITE_FAMILIES.values():
+        present = sum(col in family for col in numeric)
+        if present:
+            rows.append([family.get(col, 0) / present for col in numeric])
+    return rows
 
 
 class _SignComposite(BaseEstimator):
-    """Average of the signed, standardised inputs; `signs` is aligned with the numeric columns (0 = unused)."""
+    """Equal-weighted average of signal families; `weights` has a row per family, aligned with the numeric columns.
 
-    def __init__(self, signs=None):
-        self.signs = signs
+    Fitting learns scales only, never the target: each family's average is brought to unit variance (averaging
+    correlated signals shrinks it less than independent ones), so every family carries the same weight.
+    """
+
+    def __init__(self, weights=None):
+        self.weights = weights
 
     def fit(self, X, y):
         self.n_features_in_ = X.shape[1]
+        families = self._families(X)
+        self.family_scale_ = _positive_sd(families)
+        self.scale_ = _positive_sd((families / self.family_scale_).mean(axis=1, keepdims=True))
         return self
 
+    def _families(self, X) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        if not self.weights:  # none of the documented signals is available: every stock scores the same
+            return np.zeros((len(X), 1))
+        weights = np.asarray(self.weights, dtype=float)
+        return X[:, : weights.shape[1]] @ weights.T
+
     def _composite(self, X) -> np.ndarray:
-        signs = np.asarray(self.signs, dtype=float)
-        X = np.asarray(X, dtype=float)[:, : len(signs)]
-        used = max(int((signs != 0).sum()), 1)
-        # An average of k roughly independent standard normals has sd 1/sqrt(k); rescale, then map to (0, 1).
-        return norm.cdf(X @ signs / used * np.sqrt(used))
+        return norm.cdf((self._families(X) / self.family_scale_).mean(axis=1) / self.scale_[0])
+
+
+def _positive_sd(values: np.ndarray) -> np.ndarray:
+    sd = values.std(axis=0)
+    return np.where(sd > 1e-12, sd, 1.0)
 
 
 class CompositeClassifier(ClassifierMixin, _SignComposite):
@@ -112,14 +127,14 @@ def _boosting(kind, learning_rate=0.05, max_leaf_nodes=15):
     return cls(max_iter=200, learning_rate=learning_rate, max_leaf_nodes=max_leaf_nodes, l2_regularization=1.0, random_state=42)
 
 
-# name -> target kinds it supports, constructor(kind, signs, **params), and the small grid searched
+# name -> target kinds it supports, constructor(kind, weights, **params), and the small grid searched
 # inside each training window (choosing by rank IC on the window's own last quarter).
 MODEL_FACTORIES = {
-    "logistic_regression": {"kinds": ("binary",), "make": lambda kind, signs, C=0.5: LogisticRegression(C=C, max_iter=2000), "grid": [{"C": 0.01}, {"C": 1.0}]},
-    "ridge": {"kinds": ("rank",), "make": lambda kind, signs, alpha=1000.0: Ridge(alpha=alpha), "grid": [{"alpha": 10.0}, {"alpha": 1e3}, {"alpha": 1e5}]},
-    "random_forest": {"kinds": ("binary", "rank"), "make": lambda kind, signs, **p: _forest(kind, **p), "grid": [{"min_samples_leaf": 100}, {"min_samples_leaf": 500}]},
-    "gradient_boosting": {"kinds": ("binary", "rank"), "make": lambda kind, signs, **p: _boosting(kind, **p), "grid": [{"learning_rate": 0.05, "max_leaf_nodes": 15}, {"learning_rate": 0.03, "max_leaf_nodes": 7}]},
-    "composite": {"kinds": ("binary", "rank"), "make": lambda kind, signs: (CompositeClassifier if kind == "binary" else CompositeRegressor)(signs=signs), "grid": []},
+    "logistic_regression": {"kinds": ("binary",), "make": lambda kind, weights, C=0.5: LogisticRegression(C=C, max_iter=2000), "grid": [{"C": 0.01}, {"C": 1.0}]},
+    "ridge": {"kinds": ("rank",), "make": lambda kind, weights, alpha=1000.0: Ridge(alpha=alpha), "grid": [{"alpha": 10.0}, {"alpha": 1e3}, {"alpha": 1e5}]},
+    "random_forest": {"kinds": ("binary", "rank"), "make": lambda kind, weights, **p: _forest(kind, **p), "grid": [{"min_samples_leaf": 100}, {"min_samples_leaf": 500}]},
+    "gradient_boosting": {"kinds": ("binary", "rank"), "make": lambda kind, weights, **p: _boosting(kind, **p), "grid": [{"learning_rate": 0.05, "max_leaf_nodes": 15}, {"learning_rate": 0.03, "max_leaf_nodes": 7}]},
+    "composite": {"kinds": ("binary", "rank"), "make": lambda kind, weights: (CompositeClassifier if kind == "binary" else CompositeRegressor)(weights=weights), "grid": []},
 }
 DEFAULT_MODEL = "random_forest"
 
@@ -161,8 +176,7 @@ def make_pipeline(model_name: str, numeric: list[str], categorical: list[str], k
         ],
         remainder="drop",
     )
-    signs = [COMPOSITE_SIGNS.get(col, 0) for col in numeric]
-    return Pipeline([("preprocessor", preprocessor), ("model", entry["make"](kind, signs, **(params or {})))])
+    return Pipeline([("preprocessor", preprocessor), ("model", entry["make"](kind, composite_weights(numeric), **(params or {})))])
 
 
 def predict_score(pipeline: Pipeline, X: pd.DataFrame) -> np.ndarray:
@@ -223,8 +237,8 @@ def tune_params(model_name: str, rows: pd.DataFrame, numeric: list[str], categor
     best, best_ic = grid[0], -np.inf
     for params in grid:
         pipeline = fit_model(model_name, inner, numeric, categorical, max_rows // 2, spec.target_column, spec.target, params, spec.horizon)
-        scored = validation.assign(score=predict_score(pipeline, validation[numeric + categorical]))
-        ic = information_coefficients(scored, "score", spec.future_column).mean()
+        scored = validation.assign(score=neutralize_scores(validation, predict_score(pipeline, validation[numeric + categorical]), spec.neutral))
+        ic = information_coefficients(scored, "score", spec.tradable_column).mean()
         if np.isfinite(ic) and ic > best_ic:
             best, best_ic = params, ic
     return best
@@ -290,6 +304,9 @@ def suspect_moves(features: pd.DataFrame, sessions: int = 5) -> dict[str, str]:
 def score_latest(features: pd.DataFrame, model_bundle: dict, max_staleness_days: int = MAX_STALENESS_DAYS) -> pd.DataFrame:
     """Score each ticker's most recent row, ranked by the model's score (rank 1 = highest).
 
+    The score is neutralised exactly as in the backtest (the exposures are saved with the model);
+    `raw_probability` keeps the model's own output.
+
     Tickers left out because of a suspect recent move are listed in `result.attrs["excluded"]`.
     """
     columns = model_bundle["numeric"] + model_bundle["categorical"]
@@ -302,7 +319,9 @@ def score_latest(features: pd.DataFrame, model_bundle: dict, max_staleness_days:
     for col in columns:  # a bundle trained on richer data than this frame: missing inputs are imputed
         if col not in latest.columns:
             latest[col] = np.nan
-    latest["model_probability"] = predict_score(model_bundle["pipeline"], latest[columns])
+    latest["raw_probability"] = predict_score(model_bundle["pipeline"], latest[columns])
+    neutral = (model_bundle.get("spec") or {}).get("neutral") or ()
+    latest["model_probability"] = neutralize_scores(latest, latest["raw_probability"], neutral, by=None)
     latest = latest.sort_values("model_probability", ascending=False).reset_index(drop=True)
     latest["rank"] = latest.index + 1
     latest.attrs["excluded"] = excluded

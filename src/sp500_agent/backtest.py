@@ -13,6 +13,8 @@ Construction options, all aimed at the cost drag that decides short-horizon resu
 - `construction="optimizer"`: a cost-aware optimiser (cvxpy) with a Ledoit-Wolf risk model. Long-only
   maximises expected return net of trading costs within a tracking-error budget against the equal-weight
   universe; long-short is also neutral to market beta, size and value and runs at a target volatility.
+- `tranches`: split the money into N overlapping portfolios and replace only one at each rebalance, so a
+  position is held for N holding periods (Jegadeesh-Titman). Trades about 1/N as much on staler rankings.
 - `neutralize="sector"`: pick the top and bottom quantiles within each sector.
 
 Costs: a flat `cost_bps` per unit of weight traded, or per-stock costs (`cost_model="spread"`) that vary
@@ -53,6 +55,7 @@ class BacktestConfig:
     neutralize: str = "none"  # "none" or "sector"
     exit_quantile: float | None = None  # buffer: hold until a stock leaves this top share (None = no buffer)
     smooth_days: int = 1  # rank on the average of each stock's last N daily scores
+    tranches: int = 1  # overlapping portfolios; one is replaced per rebalance, so each is held this many periods
     construction: str = "quantile"  # "quantile" or "optimizer"
     cost_model: str = "flat"  # "flat" (cost_bps) or "spread" (cost_bps scaled by each stock's spread relative to the day's median)
     spread_range: tuple = (0.25, 4.0)  # limits on a stock's cost relative to the median stock
@@ -127,6 +130,31 @@ def _target_weights(cross_section: pd.DataFrame, config: BacktestConfig, previou
         "long_short": pd.concat([long_weights, pd.Series(-1.0 / max(len(bottom), 1), index=bottom)]),
         "benchmark": pd.Series(1.0 / n, index=ranked["ticker"]),
     }
+
+
+def _keep_listed(weights: pd.Series, listed: pd.Index) -> pd.Series:
+    """An ageing tranche without the stocks that can no longer be held (left the index, no price); each side
+    keeps its size, the proceeds going to its remaining holdings."""
+    kept = weights[weights.index.isin(listed)]
+    if len(kept) == len(weights):
+        return weights
+    out = []
+    for before, after in [(weights[weights > 0], kept[kept > 0]), (weights[weights < 0], kept[kept < 0])]:
+        out.append(after * (before.sum() / after.sum()) if len(after) else after)
+    return pd.concat(out)
+
+
+def _combine(tranches: list[pd.Series]) -> pd.Series:
+    """The whole portfolio: the average of its tranches."""
+    if len(tranches) == 1:
+        return tranches[0]
+    return pd.concat(tranches).groupby(level=0).sum() / len(tranches)
+
+
+def _drift(weights: pd.Series, realised: pd.Series) -> pd.Series:
+    """Weights after a period's returns, rescaled to the same gross exposure."""
+    drifted = weights * (1 + realised.reindex(weights.index).fillna(0.0))
+    return drifted / drifted.abs().sum() * weights.abs().sum() if drifted.abs().sum() > 0 else weights
 
 
 def _risk_factors(history: pd.DataFrame, tickers: pd.Index, lookback: int, holding_days: int) -> tuple[np.ndarray, float]:
@@ -299,8 +327,11 @@ def run_backtest(
     rebalance_dates = dates[config.offset :: config.holding_days]
     if config.construction == "optimizer" and daily_returns is None:
         raise ValueError("The optimiser needs daily_returns for its risk model (see daily_return_panel).")
+    if config.tranches < 1 or (config.tranches > 1 and config.construction == "optimizer"):
+        raise ValueError("tranches must be at least 1, and overlapping tranches need the quantile construction.")
 
     previous = {name: pd.Series(dtype=float) for name in STRATEGIES}
+    books: list[dict[str, pd.Series]] = []  # each tranche's current weights per strategy
     rows = []
     borrow = config.borrow_bps / 10_000 * config.holding_days / TRADING_DAYS_PER_YEAR
     for date in rebalance_dates:
@@ -313,7 +344,13 @@ def run_backtest(
             history = daily_returns.loc[: pd.Timestamp(date)]
             targets = _optimize(cross_section, config, previous, history, unit_cost)
         else:
-            targets = _target_weights(cross_section, config, previous)
+            if not books:  # start fully invested: every tranche begins with the first ranking
+                books = [_target_weights(cross_section, config)] * config.tranches
+            else:  # replace the oldest tranche (its own holdings set its buffer) and leave the others alone
+                listed = pd.Index(cross_section["ticker"])
+                books = [{name: _keep_listed(w, listed) for name, w in book.items()} for book in books[1:]] + [_target_weights(cross_section, config, books[0])]
+            targets = {name: _combine([book[name] for book in books]) for name in books[0]}
+            targets["benchmark"] = books[-1]["benchmark"]  # every member, equally: never staggered
         row = {"date": pd.Timestamp(date), "names": len(cross_section)}
         for name, weights in targets.items():
             gross = float((weights * realised.reindex(weights.index)).sum())
@@ -321,12 +358,15 @@ def run_backtest(
             if name == "long_short":
                 cost += borrow * float(weights[weights < 0].abs().sum())
             # Holdings drift with returns during the period; the next rebalance trades back from the drifted weights.
-            drifted = weights * (1 + realised.reindex(weights.index))
-            previous[name] = drifted / drifted.abs().sum() * weights.abs().sum() if drifted.abs().sum() > 0 else weights
+            previous[name] = _drift(weights, realised)
             row[f"{name}_gross"] = gross
             row[f"{name}_turnover"] = turnover
             row[f"{name}_cost"] = cost
             row[name] = gross - cost
+        if config.construction != "optimizer":
+            books = [{name: _drift(w, realised) for name, w in book.items()} for book in books]
+            if config.tranches > 1:
+                previous.update({name: _combine([book[name] for book in books]) for name in ("long_only", "long_short")})
         rows.append(row)
 
     returns = pd.DataFrame(rows)

@@ -45,6 +45,12 @@
 - **Web dashboard:** FastAPI + React, with a chat that streams each tool call; a Streamlit alternative.
 - **Engineering:** Docker, GitHub Actions (tests, dashboard build, container smoke test), a demo mode that caps LLM cost.
 
+**Neutral, tradable scoring (December 2026)**
+- Targets, ICs and tuning use the return from the next session's close, the one the backtest earns.
+- Beta and volatility tilts regressed out of every day's scores, in research and in the live ranking.
+- The anomaly composite averages within signal families before averaging across them.
+- Overlapping tranches (`--tranches`), compared with the other constructions on every run.
+
 ## Next
 
 **Data**
@@ -59,7 +65,7 @@
 - LightGBM with a ranking objective (lambdarank) alongside the rank regressors.
 
 **Quant**
-- A daily-resolution backtest, so overlapping (Jegadeesh-Titman) tranches can be held at once rather than compared start by start.
+- A daily-resolution backtest, so risk and drawdowns are measured daily rather than once per holding period.
 - A structural factor risk model (industry and style factors) in place of the Ledoit-Wolf sample covariance.
 - Market-impact costs that scale with trade size relative to daily volume.
 

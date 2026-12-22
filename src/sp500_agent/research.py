@@ -53,16 +53,18 @@ from .validation import (
     walk_forward,
 )
 
+EXPOSURE_LABELS = {"beta_252": "market-beta", "volatility_20d": "volatility"}
 STRATEGY_NAMES = {"long_only": "Long top 20%", "long_short": "Long-short", "benchmark": "Equal-weight benchmark", MARKET: "S&P 500 (SPY)"}
 # The portfolio the production backtest runs, fixed before looking at results: the top fifth, kept until a
 # holding drops out of the top two-fifths, ranked on 3-day-average scores, with costs that vary by stock.
 DEFAULT_PORTFOLIO = BacktestConfig(exit_quantile=0.4, smooth_days=3, cost_model="spread")
 # Portfolio constructions compared on the same predictions (the first is the original weekly rebalance).
 CONSTRUCTIONS = {
-    "Top 20%, no buffer (original)": dict(exit_quantile=None, smooth_days=1, construction="quantile"),
-    "Buffer: sell below top 40%": dict(exit_quantile=0.4, smooth_days=1, construction="quantile"),
-    "Buffer + 3-day score average": dict(exit_quantile=0.4, smooth_days=3, construction="quantile"),
-    "Optimiser: cost-aware, beta/size/value neutral": dict(exit_quantile=None, smooth_days=3, construction="optimizer"),
+    "Top 20%, no buffer (original)": dict(exit_quantile=None, smooth_days=1, construction="quantile", tranches=1),
+    "Buffer: sell below top 40%": dict(exit_quantile=0.4, smooth_days=1, construction="quantile", tranches=1),
+    "Buffer + 3-day score average": dict(exit_quantile=0.4, smooth_days=3, construction="quantile", tranches=1),
+    "Slower: buffer + average, four overlapping tranches": dict(exit_quantile=0.4, smooth_days=3, construction="quantile", tranches=4),
+    "Optimiser: cost-aware, beta/size/value neutral": dict(exit_quantile=None, smooth_days=3, construction="optimizer", tranches=1),
 }
 
 ARTIFACT_FILES = {
@@ -738,7 +740,7 @@ The model is refit every {eda.get('retrain_every') or 'fold'} sessions on all ea
 
 {_table(comparison)}
 
-Selected model: **{run.best_model}** (highest Newey-West t-stat of the rank IC; the portfolio trades the ranking, so IC is the measure that matters). The composite is a fixed-sign average of documented anomalies: a fitted model has to beat it to justify itself. IC is the average daily rank correlation between the score and the realised {run.spec.horizon}-day return; the Newey-West t-stat uses every date and corrects for overlapping windows (|t| > 2 is the usual bar). AUC scores the split at the median.
+Selected model: **{run.best_model}** (highest Newey-West t-stat of the rank IC; the portfolio trades the ranking, so IC is the measure that matters). The composite is a fixed-sign average of documented anomalies, averaged within signal families and then across them: a fitted model has to beat it to justify itself. IC is the average daily rank correlation between the score and the {run.spec.horizon}-day return a portfolio could earn (entered {EXECUTION_LAG_DAYS} session after the signal); the Newey-West t-stat uses every date and corrects for overlapping windows (|t| > 2 is the usual bar). AUC scores the split at the median.
 
 ### Calibration of {run.best_model}
 
@@ -750,7 +752,7 @@ Selected model: **{run.best_model}** (highest Newey-West t-stat of the rank IC; 
 
 ### Single-signal benchmark
 
-Information coefficient of each input on its own over the same period. If a single feature matches the model, the model adds little.
+Information coefficient of each input on its own over the same period, against the same tradable returns. Inputs are shown as they are, without removing beta and volatility, so a risk signal can look strong or weak just because of how the market moved. If a single feature matches the model, the model adds little.
 
 {_table(signals)}
 """]
@@ -761,9 +763,11 @@ Information coefficient of each input on its own over the same period. If a sing
         decay = run.ic_decay.pivot(index="signal", columns="horizon", values="ic_mean")
         decay = decay.map(lambda v: _num(v, 4)).reset_index()
         decay.columns = ["signal", *[f"{h}d" for h in decay.columns[1:]]]
-        sections.append("### How long the signals last (IC decay)\n\nRank IC against forward returns of 1 to 63 sessions. A signal that fades within days can't pay for frequent trading.\n\n" + _table(decay) + "\n")
+        sections.append("### How long the signals last (IC decay)\n\nRank IC against returns over 1 to 63 sessions, entered one session after the signal. A signal that fades within days can't pay for frequent trading.\n\n" + _table(decay) + "\n")
 
     excess = stats.loc["long_only"].get("excess_cagr_vs_equal_weight")
+    neutral = f" The scores have each day's {' and '.join(EXPOSURE_LABELS.get(e, e) for e in run.spec.neutral)} tilts regressed out, so the ranking isn't a bet on calm stocks." if run.spec.neutral else ""
+    tranches = f" The money is split into {cfg.tranches} overlapping tranches, one replaced at each rebalance." if cfg.tranches > 1 else ""
     buffer = f", kept until it drops out of the top {cfg.exit_quantile:.0%}" if cfg.exit_quantile else ""
     smoothing = f" Scores are averaged over each stock's last {cfg.smooth_days} sessions." if cfg.smooth_days > 1 else ""
     costs = (
@@ -774,7 +778,7 @@ Information coefficient of each input on its own over the same period. If a sing
     construction = "a cost-aware optimiser" if cfg.construction == "optimizer" else f"the top {cfg.quantile:.0%}{' of each sector' if cfg.neutralize == 'sector' else ''}{buffer}"
     sections.append(f"""## 3. Backtest
 
-Every {cfg.holding_days} sessions, rank stocks by the out-of-sample score. Enter {EXECUTION_LAG_DAYS} session after the signal and hold for {cfg.holding_days} sessions. Long-only holds {construction}; long-short also shorts the bottom of the ranking; the equal-weight benchmark holds every member equally{"; the S&P 500 is SPY with dividends reinvested" if MARKET in set(summary["strategy"]) else ""}.{smoothing} {costs} Stocks that stop trading stay in until their last price.
+Every {cfg.holding_days} sessions, rank stocks by the out-of-sample score. Enter {EXECUTION_LAG_DAYS} session after the signal and hold for {cfg.holding_days} sessions. Long-only holds {construction}; long-short also shorts the bottom of the ranking; the equal-weight benchmark holds every member equally{"; the S&P 500 is SPY with dividends reinvested" if MARKET in set(summary["strategy"]) else ""}.{neutral}{smoothing}{tranches} {costs} Stocks that stop trading stay in until their last price.
 
 {_table(backtest)}
 
@@ -796,7 +800,7 @@ Return by prediction quintile (Q5 = highest score):
             "long-short Sharpe": c["long_short_sharpe"].map(lambda v: _num(v, 2)),
             "long-short cost drag": c["long_short_cost_drag"].map(_pct),
         })
-        sections.append("### Portfolio construction: where the costs go\n\nThe same predictions traded four ways. The buffer and the smoothing cut turnover; the optimiser trades only when the expected gain beats the cost, and its long-short is neutral to market beta, size and value.\n\n" + _table(table) + "\n")
+        sections.append(f"### Portfolio construction: where the costs go\n\nThe same predictions traded {len(c)} ways. The buffer and the smoothing cut turnover; overlapping tranches replace a quarter of the portfolio at each rebalance, holding every position four times as long; the optimiser trades only when the expected gain beats the cost, and its long-short is neutral to market beta, size and value.\n\n" + _table(table) + "\n")
     if run.staggered is not None and not run.staggered.empty:
         s = run.staggered
         table = pd.DataFrame({

@@ -49,7 +49,8 @@ The pipeline writes files: features, a trained model, research artifacts and a r
 | `config.py` | Paths, horizons, and `ResearchSpec`, which defines what the model predicts |
 | `model.py` | Model zoo (classifiers and rank regressors, plus a fixed-sign anomaly composite), training on non-overlapping dates, tuning inside the training window, scoring the latest date |
 | `validation.py` | Walk-forward refits, model comparison by IC, calibration, permutation importance, IC by year/sector/size, IC decay |
-| `backtest.py` | Portfolio construction (quantiles, buffers, smoothing, cvxpy optimiser), per-stock spread costs and borrow fees, staggered starts, cost sensitivity |
+| `neutral.py` | Removes each day's beta and volatility tilts from the scores |
+| `backtest.py` | Portfolio construction (quantiles, buffers, smoothing, overlapping tranches, cvxpy optimiser), per-stock spread costs and borrow fees, staggered starts, cost sensitivity |
 | `attribution.py` | Home-made factor portfolios and regression; the Fama-French cross-check; Newey-West t-stats |
 | `stats.py` | Information coefficients, Newey-West and HAC errors, stationary bootstrap, probabilistic and deflated Sharpe, probability of backtest overfitting |
 | `research.py` | Orchestrates a run on the research window: comparison, backtests, robustness, setup experiments, artifacts, report; scores the holdout once on request |
@@ -130,22 +131,23 @@ Cross-sectional ranks and relative targets are computed among that day's index m
 - **Snapshot fields:** fundamentals from the static Kaggle snapshot are display-only and never ranked, because they'd leak the future.
 
 **Targets.** For each horizon (5 and 21 trading days):
-- the forward return and the *tradable* return (enter one session later, hold the horizon), both kept for stocks that stop trading;
+- the forward return and the *tradable* return (enter one session later, hold the horizon), both kept for stocks that stop trading. Every target, IC and tuning score uses the tradable return, so nothing is rewarded for a move that happens before the portfolio can enter;
 - yes/no targets: rises, beats the median member, beats the median of its own sector;
-- ranked targets: the percentile of the volatility-scaled forward return among all members, or within the sector. A model of this target predicts the expected percentile, which is also the probability of beating a randomly chosen peer, and keeps the magnitude information a yes/no label throws away.
+- ranked targets: the percentile of the volatility-scaled tradable return among all members, or within the sector. A model of this target predicts the expected percentile, which is also the probability of beating a randomly chosen peer, and keeps the magnitude information a yes/no label throws away.
 
 A peer group needs at least 4 members.
 
-**`ResearchSpec`** picks one target: `horizon` × `relative_to` (`market`, `sector` or `absolute`) × `target` (`binary` or `rank`). It also supplies the column names, the wording used in the app and agent, and the backtest's holding period and portfolio construction. `PRODUCTION_SPEC` (5-day, ranked against all members) is the served one; `EXPERIMENT_SPECS` are compared on every run.
+**`ResearchSpec`** picks one target: `horizon` × `relative_to` (`market`, `sector` or `absolute`) × `target` (`binary` or `rank`), plus the risk exposures to remove from the scores (`neutral`). It also supplies the column names, the wording used in the app and agent, and the backtest's holding period and portfolio construction. `PRODUCTION_SPEC` (5-day, ranked against all members) is the served one; `EXPERIMENT_SPECS` are compared on every run.
 
 ## Validation and model selection
 
 - **Holdout:** research uses dates before `HOLDOUT_START` (default 2025-01-01); labels whose forward window reaches into the holdout are blanked. `run_pipeline.py --evaluate-holdout` scores the frozen production model, hyperparameters and portfolio on the holdout and appends the result, with a timestamp and git commit, to `reports/research/holdout_log.jsonl`, so every look is on record.
 - **Refits:** expanding-window walk-forward. The first half of the research dates is training; after that the model is refit every 63 sessions (about a quarter) on everything earlier.
+- **Neutral scores** (`neutral.py`): each day's scores are regressed on that day's beta and volatility scores and the residual is ranked, with the day's mean added back. Without this the model is largely a bet on calm stocks, and the resulting short-market position hides any selection skill. Model selection, tuning, the backtest, the live ranking and the forward test all use the neutral score; `raw_probability` keeps the model's own output, and one experiment ranks on it for comparison. Dates with fewer than 10 stocks are left as they are.
 - **Embargo:** each refit trains on dates ending `horizon + 1` sessions before its test block, so no training label overlaps a test label.
 - **Independent training rows:** training uses one date per `horizon`-session window, so no two labels share a forward window.
 - **Tuning:** a small grid per model is searched inside each training window (fit on its first 75%, scored by rank IC on the rest after a gap).
-- **Models:** for yes/no targets, logistic regression, random forest and gradient boosting classifiers; for ranked targets, ridge regression and random forest and gradient boosting regressors. Both get the **anomaly composite**: documented signals with signs fixed from the literature, averaged, nothing fitted. A fitted model that can't beat it isn't earning its complexity.
+- **Models:** for yes/no targets, logistic regression, random forest and gradient boosting classifiers; for ranked targets, ridge regression and random forest and gradient boosting regressors. Both get the **anomaly composite**: documented signals with signs fixed from the literature, averaged within six families (reversal, momentum, low risk, value, quality, events) and then across them, so four versions of "low risk" don't outvote everything else. Only scales are fitted, never the target. A fitted model that can't beat it isn't earning its complexity.
 - **Selection:** the model with the highest Newey-West t-stat of its out-of-sample rank IC. The portfolio trades the ranking, so the ranking is what's scored; AUC (against the median split) and Brier are reported alongside.
 - **IC statistics:** the mean daily rank IC, with a Newey-West t-stat (lags = horizon) that uses every date and corrects for overlapping windows; the older t-stat on non-overlapping dates is kept for comparison.
 - **Diagnostics:** decile calibration, permutation importance on the last refit's unseen data, the IC of every single feature, the model's IC by year, by sector and by size tercile, and IC decay from 1 to 63 sessions for the model and its strongest inputs.
@@ -163,6 +165,7 @@ A peer group needs at least 4 members.
 1. **Portfolios:**
    - **Long-only:** the top quantile, equal-weighted. With a **buffer** (`exit_quantile`), a holding is only sold once it drops out of a wider band (production: buy in the top 20%, sell below the top 40%). Scores can be **smoothed** over the last few daily predictions (production: 3).
    - **Long-short:** also shorts the bottom quantile, equal-weighted; dollar-neutral.
+   - **Overlapping tranches** (`tranches`): the money is split into N portfolios and one is replaced at each rebalance, so each position is held N periods and trading falls to about 1/N (Jegadeesh-Titman). All tranches start with the first ranking, so the portfolio is fully invested from day one.
    - **Optimiser** (`construction="optimizer"`, cvxpy): expected returns from the scores (IC × volatility × z-score, after Grinold), a Ledoit-Wolf risk model from the last 126 days of returns, and per-stock trading costs in the objective, spread over four holding periods (the typical life of a position), so it only trades when the expected gain beats the cost. Charging the full cost against one period's alpha makes it never trade, so its backtest would just hold its first portfolio. Long-only stays within a 4% tracking-error budget against the equal-weight universe; long-short within a 10% volatility budget, neutral to market beta, size and value.
    - **Sector-neutral variant:** picks the top and bottom quantile within every sector of 4 or more stocks.
    - **Benchmarks:** an equal-weight portfolio of all members (the like-for-like reference for an equal-weighted portfolio of members), and SPY (dividends included) over exactly the same entry and exit sessions.
@@ -171,7 +174,7 @@ A peer group needs at least 4 members.
 4. **Statistics:** CAGR, volatility, Sharpe (in excess of the 3-month T-bill for long portfolios; raw for long-short), drawdown, hit rate, turnover, cost drag, excess return and information ratio against both benchmarks, rank IC at rebalances, and returns by prediction quintile.
 
 **Robustness** (all in the report, the Backtest page and the agent's tools):
-- **Constructions:** the same predictions traded as the original top 20%, with the buffer, with buffer and smoothing, and through the optimiser.
+- **Constructions:** the same predictions traded as the original top 20%, with the buffer, with buffer and smoothing, with four overlapping tranches on top, and through the optimiser.
 - **Staggered starts:** the backtest started on each session of the holding period; the range is calendar luck.
 - **Cost sensitivity:** net CAGR at flat costs from 0 to 40 bps, and the break-even cost.
 - **Bootstrap:** stationary-bootstrap 95% intervals for CAGR, Sharpe and alpha.
@@ -247,6 +250,7 @@ All tests run offline:
 | Bias fixes | Former members get a SIC sector or none, never a placeholder; stocks that stop trading keep their returns; sessions, not rows |
 | Data | SEC restatements ignored, Q4 derived, share classes summed; membership intervals; recycled tickers dropped |
 | Quant | Backtest arithmetic, costs, buffers, smoothing, spread costs and borrow, optimiser constraints, staggered starts, sector-neutral picks, SPY windows; attribution recovers known betas and alpha |
+| Neutral scores | The beta and volatility tilts vanish while the skill and the level stay; the live ranking is neutralised like the backtest; labels ignore moves before entry; composite families weigh the same; tranches trade about a quarter as much and hold the right positions |
 | Statistics | Newey-West shrinks overlapping t-stats; bootstrap intervals cover the truth; deflated Sharpe falls with trials; overfitting probability ≈ 0.5 for noise, low for a real edge |
 | Agent and API | Every tool returns strict JSON; tool errors; append-only history; streamed events; demo limits; SPA routing |
 
