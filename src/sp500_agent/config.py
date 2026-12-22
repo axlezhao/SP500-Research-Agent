@@ -30,6 +30,11 @@ HORIZONS = (5, 21)
 DECAY_HORIZONS = (1, 2, 5, 10, 21, 42, 63)
 
 
+# Risk exposures removed from every day's scores before stocks are ranked (see neutral.py). Without this the
+# ranking is largely a bet on low-beta, low-volatility stocks, whose market exposure hides any selection skill.
+NEUTRAL_EXPOSURES = ("beta_252", "volatility_20d")
+
+
 @dataclass(frozen=True)
 class ResearchSpec:
     """What the model predicts.
@@ -40,11 +45,15 @@ class ResearchSpec:
     its peers by volatility-scaled forward return (0 to 1). A model of the rank predicts the expected
     percentile, which equals the probability of beating a randomly chosen peer, so it keeps magnitude
     information that the yes/no label throws away.
+    neutral: exposures regressed out of each day's scores before ranking; () ranks on the raw model score.
+
+    Labels are the returns a portfolio can earn: from the close EXECUTION_LAG_DAYS after the signal.
     """
 
     horizon: int = 5
     relative_to: str = "market"
     target: str = "binary"
+    neutral: tuple[str, ...] = NEUTRAL_EXPOSURES
 
     def __post_init__(self) -> None:
         if self.horizon not in HORIZONS:
@@ -95,20 +104,22 @@ class ResearchSpec:
     @property
     def label(self) -> str:
         peers = {"market": "vs. all members", "sector": "vs. own sector", "absolute": "up or down"}[self.relative_to]
-        return f"{self.horizon}-day, {peers}" + (", ranked" if self.is_rank else "")
+        return f"{self.horizon}-day, {peers}" + (", ranked" if self.is_rank else "") + ("" if self.neutral else ", raw score")
 
     def as_dict(self) -> dict:
-        return {"horizon": self.horizon, "relative_to": self.relative_to, "target": self.target, "description": self.description, "label": self.label}
+        return {"horizon": self.horizon, "relative_to": self.relative_to, "target": self.target, "neutral": list(self.neutral), "description": self.description, "label": self.label}
 
 
 # The setup the pipeline trains and the app serves: the ranked, volatility-scaled 5-day target against
 # all members. Fixed before the new experiments were run; the selection rule below is reported next to it.
 PRODUCTION_SPEC = ResearchSpec(horizon=5, relative_to="market", target="rank")
-# The setups compared in every research run: the original yes/no labels, then the ranked targets.
+# The setups compared in every research run: the original yes/no labels, then the ranked targets, and the
+# production target without neutralising, to show what the risk tilt was worth.
 EXPERIMENT_SPECS = (
     ResearchSpec(5, "absolute"),
     ResearchSpec(5, "market"),
     ResearchSpec(5, "market", "rank"),
+    ResearchSpec(5, "market", "rank", neutral=()),
     ResearchSpec(5, "sector", "rank"),
     ResearchSpec(21, "market", "rank"),
     ResearchSpec(21, "sector", "rank"),

@@ -22,8 +22,10 @@ from scipy.stats import norm
 EULER_GAMMA = 0.5772156649015329
 
 
-def information_coefficients(df: pd.DataFrame, score_col: str, return_col: str = "future_return", min_names: int = 5) -> pd.Series:
+def information_coefficients(df: pd.DataFrame, score_col: str, return_col: str = "tradable_return", min_names: int = 5) -> pd.Series:
     """Per-date Spearman rank correlation between a score and the forward return (the quant 'IC').
+
+    The default is the tradable return, entered one session after the signal like the backtest.
 
     Computed with grouped sums rather than a Python call per date, which matters with thousands of dates.
     """

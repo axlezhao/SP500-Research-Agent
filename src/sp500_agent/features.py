@@ -194,7 +194,8 @@ def forward_returns(prices: pd.DataFrame, delisting_returns: dict | None = None)
         out[f"future_return_{horizon}d"] = future
         # The return a backtest can actually earn: enter EXECUTION_LAG_DAYS after the signal, hold `horizon` sessions.
         out[f"tradable_return_{horizon}d"] = price_ahead(horizon + EXECUTION_LAG_DAYS) / by_ticker["close"].shift(-EXECUTION_LAG_DAYS) - 1
-        out[f"target_up_{horizon}d"] = (future > 0).astype(float).where(future.notna())
+        tradable = out[f"tradable_return_{horizon}d"]
+        out[f"target_up_{horizon}d"] = (tradable > 0).astype(float).where(tradable.notna())
     return pd.DataFrame(out, index=prices.index)
 
 
@@ -345,20 +346,22 @@ def add_cross_sectional_features(features: pd.DataFrame) -> pd.DataFrame:
         features["return_20d_vs_sector"] = features["return_20d"] - sector_median
 
     # Targets. Binary: beat the median member (or the sector median). Rank: percentile of the
-    # volatility-scaled forward return among the same peers, centred so its mean is 0.5 each day.
+    # volatility-scaled forward return among the same peers, centred so its mean is 0.5 each day. Both use
+    # the tradable return (entry one session after the signal): a label starting at the signal's own close
+    # rewards signals for an overnight-to-next-close move, mostly short-term reversal, that no portfolio here earns.
     groups = {"market": ["date"], "sector": ["date", "sector"]} if "sector" in features.columns else {"market": ["date"]}
     vol = features["volatility_20d"].clip(lower=MIN_TARGET_VOL)
     for horizon in HORIZONS:
-        future_col = f"future_return_{horizon}d"
-        known = features[future_col].notna()
-        scaled = (features[future_col] / vol).rename("scaled")
+        return_col = f"tradable_return_{horizon}d"
+        known = features[return_col].notna()
+        scaled = (features[return_col] / vol).rename("scaled")
         for name, keys in groups.items():
             binary_name = "median" if name == "market" else "sector"
-            grouped = universe.groupby(keys)[future_col]
+            grouped = universe.groupby(keys)[return_col]
             median_forward = grouped.transform("median").reindex(features.index)
             # A median of one or two stocks isn't a meaningful peer group (a stock can't beat itself).
             enough = grouped.transform("count").reindex(features.index) >= MIN_PEER_GROUP
-            beat = (features[future_col] > median_forward).astype(float)
+            beat = (features[return_col] > median_forward).astype(float)
             features[f"target_beat_{binary_name}_{horizon}d"] = beat.where(known & median_forward.notna() & enough)
             ranked = pd.concat([universe[keys], scaled.reindex(universe.index)], axis=1)
             by_group = ranked.groupby(keys)["scaled"]

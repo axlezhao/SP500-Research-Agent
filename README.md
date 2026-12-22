@@ -14,7 +14,7 @@ All of it is served through a web dashboard: a FastAPI backend and a React + Typ
 
 ## What it found
 
-Can free public data rank S&P 500 stocks well enough to beat the index after costs? **Not in the original setup.** Over May 2020 to September 2026, out of sample (run of 2 October 2026, before the research overhaul described below; re-run the pipeline for current results):
+Can free public data rank S&P 500 stocks well enough to beat the index after costs? **Not in the original setup.** Over May 2020 to September 2026, out of sample (run of 2 October 2026, before the research overhaul; the [December 2026 report](#research-report-december-2026) below covers what changed since):
 
 | Portfolio (5-day rebalance) | CAGR | Sharpe | Alpha vs. 4 factors (t) |
 |---|---|---|---|
@@ -26,6 +26,78 @@ Can free public data rank S&P 500 stocks well enough to beat the index after cos
 - **Other setups don't change that.** A monthly horizon and sector-neutral portfolios were also tested; none shows alpha distinguishable from zero.
 
 [Read the full findings →](docs/FINDINGS.md)
+
+## Research report: December 2026
+
+**Question.** On prices alone, the model's long-short portfolio lost 12% a year. Was the ranking worthless, or was something hiding it? And would more machine learning help?
+
+**Answer.** Something was hiding it. The ranking was largely a bet on calm, low-beta stocks, and that bet lost money in a rising market. With the bet removed, a small ranking ability shows up and the losses stop, but **there is still no tradable edge**: alpha is zero and the long-only portfolio still trails an equal-weight one. Gradient boosting and neural networks didn't beat a simple linear model.
+
+### Data and method
+
+- **Data:** daily Yahoo prices for 465 current S&P 500 members, each used only from the date it joined the index. Price signals only: no SEC fundamentals, earnings or macro data.
+- **Test:** the pipeline's own walk-forward run on data from 2014, refit every quarter, tested out of sample from July 2019 to December 2024, after costs (10 bps for the median stock). The 2025 holdout was not touched.
+- **IC** is the average daily rank correlation between scores and later returns; t-stats are Newey-West, and |t| above 2 is the usual bar.
+
+### What changed
+
+1. **Neutral scores.** Each day's market-beta and volatility tilts are regressed out of the scores before stocks are ranked.
+2. **Tradable returns.** Labels and ICs start at the next session's close, when the portfolio can buy, instead of at the signal's own close.
+3. **A balanced composite.** The baseline averages signals within six families first, so four versions of "low risk" no longer count four times.
+4. **Slower trading.** An optional portfolio of four overlapping tranches replaces a quarter of its holdings each week.
+
+### Results
+
+| | Before | After | After, with four tranches |
+|---|---|---|---|
+| Selected model | random forest | composite | composite |
+| Rank IC (t) | 0.004 (0.4) | 0.014 (2.0) | same |
+| Beta, top fifth minus bottom fifth | −0.39 | 0.01 | same |
+| Long-short CAGR | −12.4% | +0.3% | +2.7% |
+| Long-short Sharpe | −0.71 | 0.08 | 0.32 |
+| Long-short cost drag per year | 3.9% | 3.9% | 2.1% |
+| Long-only minus equal-weight, CAGR | −5.1% | −2.1% | −0.4% |
+
+The "before" IC is measured as it was then, from the signal's own close.
+
+**Neutral scores did almost all of the work.** Switching the changes on one at a time for the composite, which learns nothing from returns:
+
+| Composite | Score | Rank IC (t) | Long-short CAGR | With four tranches |
+|---|---|---|---|---|
+| Every signal weighted equally | raw | 0.002 (0.2) | −14.3% | −13.6% |
+| Balanced by family | raw | 0.004 (0.4) | −13.1% | −12.5% |
+| Every signal weighted equally | neutral | 0.015 (1.9) | +1.0% | +2.5% |
+| Balanced by family | neutral | 0.014 (2.0) | +0.3% | +2.7% |
+
+Balancing the families made little difference, and slower trading helped more once the scores were neutral.
+
+### Does more machine learning help?
+
+No, not on this data. Each model was refit every year on data from 2006 and tested on 2010 to 2024, on neutral scores and the same portfolio rules:
+
+| Model | Rank IC (t) | Long-short Sharpe | With four tranches |
+|---|---|---|---|
+| Ridge (linear) | 0.004 (0.9) | −0.46 | −0.24 |
+| Gradient boosting | 0.003 (0.9) | −0.97 | −0.53 |
+| Gradient boosting, smaller trees | 0.004 (1.1) | −0.74 | −0.43 |
+| Neural network on the same signals | 0.002 (0.5) | −0.73 | −0.35 |
+| Neural network on the last 40 daily returns | 0.000 (0.1) | −1.58 | −0.53 |
+| Average of ridge, smaller trees and the first network | 0.004 (0.9) | −0.54 | −0.19 |
+
+No model's IC differs reliably from ridge's (every |t| below 1). In the pipeline run above, the composite, which has no fitted signal weights, also beat ridge, random forest and gradient boosting. The limit is the information in the inputs, not the model. (These networks were a one-off test; they aren't part of the pipeline. The t-stats in this table use non-overlapping weeks.)
+
+### Why this isn't an edge yet
+
+- **No alpha.** Against market and momentum factors, long-short alpha is −0.2% a year (t = −0.1). What it earns comes from a momentum tilt (loading 0.37, t = 8.8).
+- **It could be luck.** The 95% interval for the long-short CAGR is −6.5% to +7.0%, and the deflated Sharpe ratio is 27%, where 95% would be convincing.
+- **It isn't steady.** The IC was 0.039 in 2020 and 0.034 in 2024, and between −0.006 and 0.008 in the other years.
+- **The test is flattering.** Companies that left the index are missing, and these changes were chosen after looking at much of the same period.
+
+### What's next
+
+1. A full live run with SEC fundamentals, earnings and former index members, to see whether they add anything to prices.
+2. New information before new models: analyst revisions, short interest, or the text of SEC filings. Text is where deep learning could earn its place, as long as the language model hasn't already learned what happened next.
+3. One look at the 2025 holdout, only once the setup is final. Two years is short, so even a real but modest edge could easily fail it.
 
 ## Quick start
 
@@ -59,17 +131,18 @@ See the [user guide](docs/GUIDE.md) for configuration, the agent and troubleshoo
 
 **Research**
 - **Signals:** short-term reversal within industry, industry and residual momentum, earnings surprise and announcement returns, beta, idiosyncratic volatility, MAX, 52-week high, value, gross profitability, accruals, asset growth, net issuance and insider buying, each ranked within its date.
-- **Target and models:** the percentile of each stock's volatility-scaled forward return, learned by ridge, random forest and gradient boosting regressors; chosen by the rank IC's Newey-West t-stat; a fixed-sign composite of known anomalies as the baseline to beat.
+- **Target and models:** the percentile of each stock's volatility-scaled return from the next session's close (what the portfolio can earn), learned by ridge, random forest and gradient boosting regressors; chosen by the rank IC's Newey-West t-stat; a fixed-sign composite of known anomalies, balanced across signal families, as the baseline to beat.
+- **Neutral scores:** each day's market-beta and volatility tilts are regressed out before ranking, in research and in the live ranking, so results measure stock selection rather than a bet on calm stocks.
 - **Walk-forward validation:** refit every quarter, hyperparameters tuned inside each training window, training on non-overlapping dates, a gap as long as the horizon, and an untouched holdout from 2025 that is scored once and logged.
 - **Diagnostics:** calibration, permutation importance, single-signal ICs, IC by year, sector and size, and IC decay from 1 to 63 days.
-- **Six research setups** compared on every run: 5- or 21-day horizon, yes/no or ranked target, against all members or the stock's own sector.
-- **Backtest:** next-day execution; per-stock costs scaled by estimated bid-ask spreads, and borrow fees; buffer zones and score smoothing; a cvxpy optimiser with a Ledoit-Wolf risk model that is neutral to beta, size and value; staggered start days; the equal-weight universe and the S&P 500 as benchmarks.
+- **Seven research setups** compared on every run: 5- or 21-day horizon, yes/no or ranked target, neutral or raw score, against all members or the stock's own sector.
+- **Backtest:** next-day execution; per-stock costs scaled by estimated bid-ask spreads, and borrow fees; buffer zones, score smoothing and overlapping tranches; a cvxpy optimiser with a Ledoit-Wolf risk model that is neutral to beta, size and value; staggered start days; the equal-weight universe and the S&P 500 as benchmarks.
 - **Is it luck?** Bootstrap confidence intervals, the deflated Sharpe ratio, the probability of backtest overfitting, and factor attribution with Newey-West t-stats on both home-made and Fama-French factors.
 
 **Agent and app**
 - **Research agent:** 15 tools including point-in-time fundamentals, live SEC filings and news, market conditions and the model's own evidence. Prompted to ground every number in a tool result and to state the model's limits.
 - **Dashboard:** overview, screener, stock pages with TradingView charts, a chat that streams each tool call as it happens, and backtest, model and data views. Light and dark themes, ⌘K search, works on phones.
-- **Engineering:** 220 offline tests; GitHub Actions runs them, builds the dashboard and smoke-tests the Docker image. A demo mode caps LLM cost for public deployments.
+- **Engineering:** 229 offline tests; GitHub Actions runs them, builds the dashboard and smoke-tests the Docker image. A demo mode caps LLM cost for public deployments.
 
 ## Screenshots
 

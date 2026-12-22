@@ -37,20 +37,25 @@ def main() -> None:
     parser.add_argument("--quantile", type=float, default=0.2, help="Share of stocks held long (and short) in the backtest.")
     parser.add_argument("--exit-quantile", type=float, default=DEFAULT_PORTFOLIO.exit_quantile, help="Buffer: keep a holding until it leaves this top share (default 0.4; equal to --quantile for none).")
     parser.add_argument("--smooth-days", type=int, default=DEFAULT_PORTFOLIO.smooth_days, help="Rank on each stock's score averaged over this many sessions (default 3).")
+    parser.add_argument("--tranches", type=int, default=DEFAULT_PORTFOLIO.tranches, help="Overlapping portfolios, one replaced per rebalance: 4 holds every position four times as long (default 1).")
     parser.add_argument("--construction", choices=["quantile", "optimizer"], default="quantile", help="Production portfolio: quantile ranks or the cost-aware optimiser.")
     parser.add_argument("--max-rows", type=int, default=150_000, help="Cap on training rows per fit, for speed.")
     parser.add_argument("--bootstrap-reps", type=int, default=2000, help="Resamples for bootstrap confidence intervals.")
     parser.add_argument("--skip-experiments", action="store_true", help="Don't compare the alternative research setups.")
     args = parser.parse_args()
+    if args.tranches < 1 or (args.tranches > 1 and args.construction == "optimizer"):
+        parser.error("--tranches must be at least 1, and more than 1 needs --construction quantile")
     load_environment()
 
     config = BacktestConfig(
-        cost_bps=args.cost_bps, quantile=args.quantile, exit_quantile=args.exit_quantile, smooth_days=args.smooth_days,
+        cost_bps=args.cost_bps, quantile=args.quantile, exit_quantile=args.exit_quantile, smooth_days=args.smooth_days, tranches=args.tranches,
         construction=args.construction, cost_model=args.cost_model, borrow_bps=args.borrow_bps,
     )
     if args.evaluate_holdout:
-        features = load_features()
         bundle = load_model()
+        if bundle.get("spec") != PRODUCTION_SPEC.as_dict():
+            parser.error("the saved model was built under a different research setup, so scoring it would waste a look at the holdout. Run python run_pipeline.py first.")
+        features = load_features()
         print(f"Evaluating {bundle['model_name']} {bundle.get('params') or ''} on the holdout from {args.holdout_start}...")
         record = evaluate_holdout(features, bundle["model_name"], bundle.get("params"), PRODUCTION_SPEC, args.holdout_start, config, args.retrain_every or RETRAIN_EVERY, args.max_rows)
         if record["previous_evaluations"]:

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from sp500_agent.config import HORIZON_DAYS
+from sp500_agent.config import EXECUTION_LAG_DAYS, HORIZON_DAYS
 from sp500_agent.data_loader import load_news
 from sp500_agent.features import build_research_features
 
@@ -15,8 +15,9 @@ def test_latest_rows_are_kept_without_a_target(sample_raw_dir, sample_features):
     assert sample_features["date"].max() == raw["date"].max()
     for _, group in sample_features.groupby("ticker"):
         targets = group.sort_values("date")["target_up_5d"]
-        assert targets.tail(HORIZON_DAYS).isna().all()
-        assert targets.iloc[:-HORIZON_DAYS].notna().all()
+        unknown = HORIZON_DAYS + EXECUTION_LAG_DAYS  # labels start when the portfolio can enter
+        assert targets.tail(unknown).isna().all()
+        assert targets.iloc[:-unknown].notna().all()
 
 
 def test_momentum_is_not_a_copy_of_the_20_day_return(sample_features):
